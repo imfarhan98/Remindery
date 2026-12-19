@@ -30,61 +30,15 @@ jobs:
           rm -rf app/lib app/test
           cp -r lib app/lib
 
-      - name: Patch Android manifest and gradle
+      - name: Patch Android project (permissions, sounds, widget)
+        run: python3 patch.py
+
+      - name: Use stable signing key (so updates install over the old app)
         run: |
-          python3 - <<'PY'
-          import glob
-
-          m = 'app/android/app/src/main/AndroidManifest.xml'
-          s = open(m).read()
-
-          perms = '''
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
-              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
-              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
-              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-              <uses-permission android:name="android.permission.VIBRATE"/>
-              <uses-permission android:name="android.permission.WAKE_LOCK"/>
-              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-              <uses-permission android:name="android.permission.INTERNET"/>
-          '''
-          s = s.replace('<application', perms + '\n<application', 1)
-
-          recv = '''
-              <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"/>
-              <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ActionBroadcastReceiver"/>
-              <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">
-                  <intent-filter>
-                      <action android:name="android.intent.action.BOOT_COMPLETED"/>
-                      <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
-                      <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
-                      <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
-                  </intent-filter>
-              </receiver>
-          '''
-          s = s.replace('</application>', recv + '\n</application>', 1)
-
-          q = '<intent><action android:name="android.speech.RecognitionService"/></intent>'
-          if '<queries>' in s:
-              s = s.replace('<queries>', '<queries>' + q, 1)
-          else:
-              s = s.replace('</manifest>', '<queries>' + q + '</queries>\n</manifest>', 1)
-
-          s = s.replace('android:name=".MainActivity"',
-                        'android:name=".MainActivity" android:showWhenLocked="true" android:turnScreenOn="true"', 1)
-          open(m, 'w').write(s)
-
-          g = glob.glob('app/android/app/build.gradle*')[0]
-          s = open(g).read()
-          if g.endswith('.kts'):
-              s = s.replace('compileOptions {', 'compileOptions {\n        isCoreLibraryDesugaringEnabled = true', 1)
-              s += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
-          else:
-              s = s.replace('compileOptions {', 'compileOptions {\n        coreLibraryDesugaringEnabled true', 1)
-              s += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n}\n'
-          open(g, 'w').write(s)
-          PY
+          if [ -f debug.keystore ]; then
+            mkdir -p ~/.android
+            cp debug.keystore ~/.android/debug.keystore
+          fi
 
       - name: Build APK
         run: |
