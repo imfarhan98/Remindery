@@ -33,7 +33,7 @@ jobs:
       - name: Patch Android project (permissions, sounds, widget)
         run: python3 patch.py
 
-      - name: Use stable signing key (so updates install over the old app)
+      - name: Use stable signing key
         run: |
           if [ -f debug.keystore ]; then
             mkdir -p ~/.android
@@ -46,9 +46,43 @@ jobs:
           flutter pub get
           flutter build apk --release --no-shrink
 
-      - name: Publish APK as a release
+      - name: Write emulator test script
+        run: |
+          cat > test.sh <<'EOF'
+          adb install -r app/build/app/outputs/flutter-apk/app-release.apk
+          adb shell pm grant com.reminder.reminder_app android.permission.POST_NOTIFICATIONS
+          adb logcat -c
+          adb shell am start -W -n com.reminder.reminder_app/.MainActivity
+          sleep 20
+          adb logcat -d > logcat_full.txt
+          adb exec-out screencap -p > screenshot.png
+          grep -E "AndroidRuntime|FATAL|Fatal signal|flutter|reminder_app|DEBUG" logcat_full.txt | head -400 > logcat.txt
+          adb shell pidof com.reminder.reminder_app > alive.txt || echo not-running > alive.txt
+          EOF
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Test on emulator
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: bash test.sh
+
+      - name: Publish APK and test results as a release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
           name: Reminder App v${{ github.run_number }}
-          files: app/build/app/outputs/flutter-apk/app-release.apk
+          files: |
+            app/build/app/outputs/flutter-apk/app-release.apk
+            logcat.txt
+            screenshot.png
+            alive.txt
