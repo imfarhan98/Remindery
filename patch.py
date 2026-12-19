@@ -36,6 +36,8 @@ recv = '''
             <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
         </intent-filter>
     </receiver>
+    <activity android:name=".CrashActivity" android:process=":crash" android:exported="false"
+        android:theme="@android:style/Theme.DeviceDefault.Light"/>
     <receiver android:name=".ReminderWidget" android:exported="true">
         <intent-filter>
             <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
@@ -124,6 +126,81 @@ class ReminderWidget : HomeWidgetProvider() {
             }
             appWidgetManager.updateAppWidget(id, views)
         }
+    }
+}
+''' % pkg)
+
+open(kt, 'w').write('''package %s
+
+import android.content.Intent
+import android.os.Bundle
+import io.flutter.embedding.android.FlutterActivity
+import java.io.PrintWriter
+import java.io.StringWriter
+
+class MainActivity : FlutterActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val ctx = applicationContext
+        val old = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            try {
+                val sw = StringWriter()
+                e.printStackTrace(PrintWriter(sw))
+                val i = Intent(ctx, CrashActivity::class.java)
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                i.putExtra("trace", sw.toString())
+                ctx.startActivity(i)
+                Thread.sleep(1500)
+            } catch (x: Throwable) {
+            }
+            old?.uncaughtException(thread, e)
+        }
+        super.onCreate(savedInstanceState)
+    }
+}
+''' % pkg)
+
+open(kdir + '/CrashActivity.kt', 'w').write('''package %s
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Typeface
+import android.os.Bundle
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+
+class CrashActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val full = intent.getStringExtra("trace") ?: "No details"
+        val trace = if (full.length > 5000) full.take(1500) + "\\n...\\n" + full.takeLast(3500) else full
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setPadding(32, 64, 32, 32)
+        val title = TextView(this)
+        title.text = "App crashed. Screenshot this and send it to Claude"
+        title.textSize = 18f
+        title.setTypeface(null, Typeface.BOLD)
+        root.addView(title)
+        val btn = Button(this)
+        btn.text = "Copy"
+        btn.setOnClickListener {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("crash", full))
+        }
+        root.addView(btn)
+        val sv = ScrollView(this)
+        val tv = TextView(this)
+        tv.text = trace
+        tv.textSize = 11f
+        tv.setTextIsSelectable(true)
+        sv.addView(tv)
+        root.addView(sv)
+        setContentView(root)
     }
 }
 ''' % pkg)
