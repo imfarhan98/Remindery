@@ -280,10 +280,27 @@ class Pl {
 
 String payloadOf(Reminder r) => '${r.id}|${r.sound}|${r.title}';
 
-Future<void> initNotifications() async {
+String? startupError;
+
+Future<void> initTimezone() async {
   tzdata.initializeTimeZones();
-  final name = await FlutterTimezone.getLocalTimezone();
-  tz.setLocalLocation(tz.getLocation(name));
+  try {
+    final name = await FlutterTimezone.getLocalTimezone();
+    tz.setLocalLocation(tz.getLocation(name));
+  } catch (_) {
+    // fallback: pick any zone whose current offset matches the phone's
+    final off = DateTime.now().timeZoneOffset;
+    for (final loc in tz.timeZoneDatabase.locations.values) {
+      if (tz.TZDateTime.now(loc).timeZoneOffset == off) {
+        tz.setLocalLocation(loc);
+        break;
+      }
+    }
+  }
+}
+
+Future<void> initNotifications() async {
+  await initTimezone();
   await notif.initialize(
     const InitializationSettings(android: AndroidInitializationSettings('@mipmap/ic_launcher')),
     onDidReceiveNotificationResponse: onResponse,
@@ -563,19 +580,28 @@ Parsed parseText(String raw) {
 // ============================================================
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await initNotifications();
-  final p = await SharedPreferences.getInstance();
-  darkMode.value = p.getBool('dark') ?? false;
-  bigFont.value = p.getBool('big') ?? false;
-  if (p.getBool('summary') ?? false) await setSummary(true);
-
-  final d = await notif.getNotificationAppLaunchDetails();
-  if (d?.didNotificationLaunchApp ?? false) {
-    final r = d!.notificationResponse;
-    if (r != null && (r.actionId == null || r.actionId!.isEmpty)) {
-      ringing.value = r.payload;
-    }
+  try {
+    await initNotifications();
+  } catch (e) {
+    startupError = 'Notifications setup failed: $e';
   }
+  try {
+    final p = await SharedPreferences.getInstance();
+    darkMode.value = p.getBool('dark') ?? false;
+    bigFont.value = p.getBool('big') ?? false;
+    if (p.getBool('summary') ?? false) await setSummary(true);
+  } catch (e) {
+    startupError = '${startupError ?? ''}\nSettings load failed: $e';
+  }
+  try {
+    final d = await notif.getNotificationAppLaunchDetails();
+    if (d?.didNotificationLaunchApp ?? false) {
+      final r = d!.notificationResponse;
+      if (r != null && (r.actionId == null || r.actionId!.isEmpty)) {
+        ringing.value = r.payload;
+      }
+    }
+  } catch (_) {}
   runApp(const App());
 }
 
@@ -1127,6 +1153,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                   ],
                 ),
+                if (startupError != null)
+                  Container(
+                    margin: const EdgeInsets.only(top: 12),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                        color: Colors.red.withOpacity(0.12), borderRadius: BorderRadius.circular(12)),
+                    child: SelectableText('Setup problem (send this to Claude):\n$startupError',
+                        style: const TextStyle(fontSize: 12)),
+                  ),
                 const SizedBox(height: 16),
                 nextCard(next),
                 if (today.isNotEmpty) label('Later today'),
