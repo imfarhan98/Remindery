@@ -8,6 +8,27 @@ import wave
 APP = 'app/android/app'
 MAIN = APP + '/src/main'
 
+# ------------------------------------------- plugins compiled with an old SDK
+# Some plugins (e.g. file_picker) pin compileSdk 34 but need 36 now. Raise them.
+import json
+import shutil
+import subprocess
+
+if shutil.which('flutter') and os.path.exists('app/pubspec.yaml'):
+    subprocess.run(['flutter', 'pub', 'get'], cwd='app', check=True)
+    deps = json.load(open('app/.flutter-plugins-dependencies'))
+    for pl in deps.get('plugins', {}).get('android', []):
+        for gname in ('build.gradle', 'build.gradle.kts'):
+            gp = os.path.join(pl['path'], 'android', gname)
+            if not os.path.exists(gp):
+                continue
+            txt = open(gp).read()
+            new = re.sub(r'(compileSdk(?:Version)?\s*=?\s*)(\d+)',
+                         lambda mm: mm.group(1) + '36' if int(mm.group(2)) < 36 else mm.group(0), txt)
+            if new != txt:
+                open(gp, 'w').write(new)
+                print('raised compileSdk to 36 for', pl['name'])
+
 # ---------------------------------------------------------------- manifest
 m = MAIN + '/AndroidManifest.xml'
 s = open(m).read()
