@@ -66,6 +66,13 @@ if g.endswith('.kts'):
 else:
     s = s.replace('compileOptions {', 'compileOptions {\n        coreLibraryDesugaringEnabled true', 1)
     s += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"\n}\n'
+if g.endswith('.kts'):
+    s, n = re.subn(r'(buildTypes\s*\{\s*release\s*\{)',
+                   r'\1\n            isMinifyEnabled = false\n            isShrinkResources = false', s, count=1)
+else:
+    s, n = re.subn(r'(buildTypes\s*\{\s*release\s*\{)',
+                   r'\1\n            minifyEnabled false\n            shrinkResources false', s, count=1)
+print('minify disabled:', n == 1)
 open(g, 'w').write(s)
 
 # ------------------------------------------------------------ alarm sounds
