@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'package:home_widget/home_widget.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:timezone/data/latest_all.dart' as tzdata;
@@ -20,6 +23,7 @@ final ValueNotifier<bool> darkMode = ValueNotifier(false);
 final ValueNotifier<bool> bigFont = ValueNotifier(false);
 final ValueNotifier<String?> ringing = ValueNotifier(null);
 final ValueNotifier<int> reloadTick = ValueNotifier(0);
+bool alarmLaunch = false;
 
 const Color indigo = Color(0xFF4F46E5);
 
@@ -211,15 +215,36 @@ Future<void> pushWidget(List<Reminder> l) async {
     final now = DateTime.now();
     final act = l.where((e) => !e.done).toList()
       ..sort((a, b) => nextOcc(a).compareTo(nextOcc(b)));
-    final lines = act.take(4).map((r) {
-      final t = nextOcc(r);
-      final d = _sameDay(t, now) ? '' : '${t.day}/${t.month} ';
-      return '$d${clock(t)}  ${r.title}';
-    }).toList();
+    for (var i = 0; i < 4; i++) {
+      final n = i + 1;
+      if (i < act.length) {
+        final r = act[i];
+        final t = nextOcc(r);
+        await HomeWidget.saveWidgetData<String>('w_id$n', r.id.toString());
+        await HomeWidget.saveWidgetData<String>(
+            'w_t$n', _sameDay(t, now) ? clock(t) : '${t.day} ${_mo[t.month - 1]}');
+        await HomeWidget.saveWidgetData<String>('w_n$n', r.title);
+      } else {
+        await HomeWidget.saveWidgetData<String>('w_id$n', '');
+      }
+    }
     await HomeWidget.saveWidgetData<String>(
-        'w_text', lines.isEmpty ? 'All clear 🎉' : lines.join('\n'));
+        'w_more', act.length > 4 ? '+${act.length - 4} more' : '');
+    await HomeWidget.saveWidgetData<String>('w_date', dateShort(now));
     await HomeWidget.updateWidget(androidName: 'ReminderWidget');
   } catch (_) {}
+}
+
+// Called when a tick on the home screen widget is pressed (runs in background).
+@pragma('vm:entry-point')
+Future<void> widgetCallback(Uri? uri) async {
+  if (uri == null || uri.host != 'done') return;
+  final id = int.tryParse(uri.queryParameters['id'] ?? '');
+  if (id == null) return;
+  try {
+    await initNotifications();
+  } catch (_) {}
+  await markDone(id);
 }
 
 // ============================================================
@@ -392,14 +417,14 @@ Future<void> snooze(int id, String title, String sound, {int mins = 10}) async {
 }
 
 // Snooze pressed inside the app dialog: stop the ringing one, keep future repeats.
-Future<void> snoozeFromDialog(Pl p) async {
+Future<void> snoozeFromDialog(Pl p, {int mins = 10}) async {
   await notif.cancel(p.id);
   final l = await Store.load();
   final i = l.indexWhere((e) => e.id == p.id);
   if (i >= 0 && l[i].repeat != 'none' && !l[i].done) {
     await schedule(l[i], clearSnooze: false);
   }
-  await snooze(p.id, p.title, p.sound);
+  await snooze(p.id, p.title, p.sound, mins: mins);
 }
 
 Future<void> markDone(int id) async {
@@ -599,8 +624,12 @@ Future<void> main() async {
       final r = d!.notificationResponse;
       if (r != null && (r.actionId == null || r.actionId!.isEmpty)) {
         ringing.value = r.payload;
+        alarmLaunch = true;
       }
     }
+  } catch (_) {}
+  try {
+    await HomeWidget.registerInteractivityCallback(widgetCallback);
   } catch (_) {}
   runApp(const App());
 }
@@ -650,6 +679,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool showDone = false;
   final TextEditingController qc = TextEditingController();
   Timer? ticker;
+  StreamSubscription<Uri?>? wsub;
 
   @override
   void initState() {
@@ -662,12 +692,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
     load();
     askPermissions();
+    try {
+      HomeWidget.initiallyLaunchedFromHomeWidget().then(widgetUri);
+      wsub = HomeWidget.widgetClicked.listen(widgetUri);
+    } catch (_) {}
     WidgetsBinding.instance.addPostFrameCallback((_) => showRinging());
   }
 
   @override
   void dispose() {
     ticker?.cancel();
+    wsub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     reloadTick.removeListener(load);
     ringing.removeListener(showRinging);
@@ -703,36 +738,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       ..showSnackBar(SnackBar(content: Text(msg), action: action));
   }
 
+  void widgetUri(Uri? u) {
+    if (u == null || !mounted) return;
+    if (u.host == 'add') {
+      WidgetsBinding.instance.addPostFrameCallback((_) => openEditor());
+    }
+  }
+
   void showRinging() {
     final raw = ringing.value;
     if (raw == null || !mounted) return;
     ringing.value = null;
     final p = Pl.parse(raw);
     if (p == null || p.id == 0) return;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (c) => AlertDialog(
-        title: const Text('⏰ Reminder'),
-        content: Text(p.title, style: Theme.of(c).textTheme.headlineMedium),
-        actions: [
-          TextButton(
-            onPressed: () async {
-              await snoozeFromDialog(p);
-              if (c.mounted) Navigator.pop(c);
-            },
-            child: const Text('Snooze 10 min'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              await markDone(p.id);
-              if (c.mounted) Navigator.pop(c);
-            },
-            child: const Text('Done'),
-          ),
-        ],
-      ),
-    );
+    final st = WidgetsBinding.instance.lifecycleState;
+    final closeApp = alarmLaunch || (st != null && st != AppLifecycleState.resumed);
+    alarmLaunch = false;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      fullscreenDialog: true,
+      builder: (_) => RingingPage(p: p, closeApp: closeApp),
+    ));
   }
 
   // ---------- actions ----------
@@ -753,11 +778,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> openEditor({Reminder? existing, String? title, DateTime? time, String? repeat}) async {
-    final r = await showModalBottomSheet<Reminder>(
-      context: context,
-      isScrollControlled: true,
-      builder: (_) => EditorSheet(existing: existing, title: title, time: time, repeat: repeat),
-    );
+    final r = await Navigator.of(context).push<Reminder>(MaterialPageRoute<Reminder>(
+      builder: (_) => EditorPage(existing: existing, title: title, time: time, repeat: repeat),
+    ));
     if (r == null) return;
     final l = await Store.load();
     if (r.id == 0) {
@@ -820,17 +843,50 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     snack('Deleted', action: SnackBarAction(label: 'Undo', onPressed: () => restore(snap)));
   }
 
+  String backupJson(List<Reminder> l) =>
+      jsonEncode({'app': 'remindery', 'v': 1, 'reminders': l.map((e) => e.toJson()).toList()});
+
   Future<void> backup() async {
     final l = await Store.load();
-    await Clipboard.setData(ClipboardData(
-        text: jsonEncode({'app': 'remindery', 'v': 1, 'reminders': l.map((e) => e.toJson()).toList()})));
-    snack('Backup copied (${l.length} reminders). Paste it in Notes or WhatsApp to keep it safe.');
+    await Clipboard.setData(ClipboardData(text: backupJson(l)));
+    snack('Backup copied (${l.length} reminders).');
+  }
+
+  Future<void> exportFile() async {
+    try {
+      final l = await Store.load();
+      final f = File('${Directory.systemTemp.path}/remindery-backup.json');
+      await f.writeAsString(backupJson(l));
+      await Share.shareXFiles([XFile(f.path, mimeType: 'application/json')],
+          subject: 'Remindery backup');
+    } catch (e) {
+      snack('Could not export: $e');
+    }
+  }
+
+  Future<void> importFile() async {
+    try {
+      final res = await FilePicker.platform.pickFiles(type: FileType.any, withData: true);
+      if (res == null || res.files.isEmpty) return;
+      final bytes = res.files.single.bytes;
+      if (bytes == null) {
+        snack('Could not read that file');
+        return;
+      }
+      await restoreFromText(utf8.decode(bytes));
+    } catch (e) {
+      snack('Could not import: $e');
+    }
   }
 
   Future<void> restoreBackup() async {
+    final d = await Clipboard.getData('text/plain');
+    await restoreFromText(d?.text ?? '');
+  }
+
+  Future<void> restoreFromText(String text) async {
     try {
-      final d = await Clipboard.getData('text/plain');
-      final m = jsonDecode(d?.text ?? '') as Map<String, dynamic>;
+      final m = jsonDecode(text) as Map<String, dynamic>;
       final list = (m['reminders'] as List)
           .map((e) => Reminder.fromJson(e as Map<String, dynamic>))
           .toList();
@@ -859,7 +915,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await load();
       snack('Restored ${list.length} reminders');
     } catch (_) {
-      snack('No valid backup found in the clipboard');
+      snack('No valid backup found');
     }
   }
 
@@ -904,9 +960,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
                 const Divider(),
                 ListTile(
+                  leading: const Icon(Icons.ios_share),
+                  title: const Text('Export backup file'),
+                  subtitle: const Text('Send to WhatsApp, Gmail, Drive or save to Files'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    exportFile();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.file_open_outlined),
+                  title: const Text('Import backup file'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    importFile();
+                  },
+                ),
+                ListTile(
                   leading: const Icon(Icons.copy),
-                  title: const Text('Copy backup'),
-                  subtitle: const Text('Then paste it in Notes or WhatsApp'),
+                  title: const Text('Copy backup text'),
                   onTap: () {
                     Navigator.pop(ctx);
                     backup();
@@ -914,7 +986,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
                 ListTile(
                   leading: const Icon(Icons.restore),
-                  title: const Text('Restore from copied backup'),
+                  title: const Text('Restore from copied text'),
                   onTap: () {
                     Navigator.pop(ctx);
                     restoreBackup();
@@ -1335,19 +1407,19 @@ class _VoiceDialogState extends State<VoiceDialog> {
 }
 
 // ============================================================
-// Add / edit sheet
+// Add / edit page (Editor B)
 // ============================================================
-class EditorSheet extends StatefulWidget {
+class EditorPage extends StatefulWidget {
   final Reminder? existing;
   final String? title;
   final DateTime? time;
   final String? repeat;
-  const EditorSheet({super.key, this.existing, this.title, this.time, this.repeat});
+  const EditorPage({super.key, this.existing, this.title, this.time, this.repeat});
   @override
-  State<EditorSheet> createState() => _EditorSheetState();
+  State<EditorPage> createState() => _EditorPageState();
 }
 
-class _EditorSheetState extends State<EditorSheet> {
+class _EditorPageState extends State<EditorPage> {
   late TextEditingController tc;
   late TextEditingController nc;
   late DateTime time;
@@ -1362,7 +1434,10 @@ class _EditorSheetState extends State<EditorSheet> {
     final e = widget.existing;
     tc = TextEditingController(text: e?.title ?? widget.title ?? '');
     nc = TextEditingController(text: e?.note ?? '');
-    time = e?.time ?? widget.time ?? DateTime.now().add(const Duration(hours: 1));
+    // for repeating reminders show the next time it will ring, not the day it was created
+    time = e != null
+        ? nextOcc(e)
+        : (widget.time ?? DateTime.now().add(const Duration(hours: 1)));
     repeat = e?.repeat ?? widget.repeat ?? 'none';
     cat = e?.cat ?? 'Work';
     pre = e?.pre ?? 0;
@@ -1398,6 +1473,49 @@ class _EditorSheetState extends State<EditorSheet> {
     }
   }
 
+  Future<void> pickSound() async {
+    final v = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: sounds.entries
+              .map((e) => ListTile(
+                    title: Text(e.value),
+                    leading: Icon(sound == e.key ? Icons.radio_button_checked : Icons.radio_button_off),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.volume_up),
+                      tooltip: 'Test',
+                      onPressed: () => testSound(e.key),
+                    ),
+                    onTap: () => Navigator.pop(c, e.key),
+                  ))
+              .toList(),
+        ),
+      ),
+    );
+    if (v != null) setState(() => sound = v);
+  }
+
+  Future<void> pickPre() async {
+    final v = await showModalBottomSheet<int>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [0, 5, 10, 30]
+              .map((m) => ListTile(
+                    title: Text(m == 0 ? 'Off' : '$m min before'),
+                    leading: Icon(pre == m ? Icons.radio_button_checked : Icons.radio_button_off),
+                    onTap: () => Navigator.pop(c, m),
+                  ))
+              .toList(),
+        ),
+      ),
+    );
+    if (v != null) setState(() => pre = v);
+  }
+
   void save() {
     final title = tc.text.trim();
     if (title.isEmpty) {
@@ -1421,119 +1539,351 @@ class _EditorSheetState extends State<EditorSheet> {
     Navigator.pop(context, r);
   }
 
-  Widget head(String s) => Padding(
-        padding: const EdgeInsets.only(top: 14, bottom: 6),
-        child: Text(s, style: TextStyle(fontWeight: FontWeight.w600, color: muted(context))),
+  Widget panel(Widget child, {EdgeInsets padding = const EdgeInsets.symmetric(horizontal: 16, vertical: 14)}) =>
+      Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: padding,
+        decoration: BoxDecoration(color: cardColor(context), borderRadius: BorderRadius.circular(18)),
+        child: child,
+      );
+
+  Widget sub(String s) => Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Text(s, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: muted(context))),
+      );
+
+  Widget linkRow(String label, String value, VoidCallback onTap) => InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 14),
+          child: Row(children: [
+            Text(label, style: const TextStyle(fontSize: 15)),
+            const Spacer(),
+            Text('$value ›', style: TextStyle(fontSize: 15, color: muted(context))),
+          ]),
+        ),
       );
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + MediaQuery.of(context).viewInsets.bottom),
-      child: SingleChildScrollView(
+    final editing = widget.existing != null;
+    return Scaffold(
+      body: SafeArea(
         child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            TextField(
-              controller: tc,
-              textCapitalization: TextCapitalization.sentences,
-              decoration: const InputDecoration(
-                labelText: 'Reminder name',
-                border: OutlineInputBorder(),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
+              child: Row(children: [
+                IconButton.filled(
+                  onPressed: () => Navigator.pop(context),
+                  tooltip: 'Back',
+                  style: IconButton.styleFrom(
+                    backgroundColor: cardColor(context),
+                    foregroundColor: Theme.of(context).colorScheme.onSurface,
+                  ),
+                  icon: const Icon(Icons.arrow_back),
+                ),
+                Expanded(
+                  child: Center(
+                    child: Text(editing ? 'Edit reminder' : 'New reminder',
+                        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                  ),
+                ),
+                const SizedBox(width: 40),
+              ]),
+            ),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+                children: [
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.all(20),
+                    decoration: BoxDecoration(color: indigo, borderRadius: BorderRadius.circular(24)),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        TextField(
+                          controller: tc,
+                          textCapitalization: TextCapitalization.sentences,
+                          cursorColor: Colors.white,
+                          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w600, color: Colors.white),
+                          decoration: const InputDecoration(
+                            hintText: 'Reminder name',
+                            hintStyle: TextStyle(color: Color(0xFFC7D2FE)),
+                            enabledBorder:
+                                UnderlineInputBorder(borderSide: BorderSide(color: Color(0xFFA5B4FC), width: 1.5)),
+                            focusedBorder:
+                                UnderlineInputBorder(borderSide: BorderSide(color: Colors.white, width: 2)),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        InkWell(
+                          onTap: pickTime,
+                          child: Text(clock(time),
+                              style: const TextStyle(
+                                  fontSize: 48, fontWeight: FontWeight.w700, letterSpacing: -1, color: Colors.white)),
+                        ),
+                        InkWell(
+                          onTap: pickDate,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: Text('${dateShort(time)} · tap to change',
+                                style: const TextStyle(fontSize: 14, color: Color(0xFFE0E7FF))),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  panel(Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      sub('Repeat'),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: repLabel.entries
+                            .map((e) => ChoiceChip(
+                                  label: Text(e.value),
+                                  selected: repeat == e.key,
+                                  onSelected: (_) => setState(() => repeat = e.key),
+                                ))
+                            .toList(),
+                      ),
+                      if (repeat == 'monthly')
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text('Repeats on day ${time.day} of every month',
+                              style: TextStyle(fontSize: 12, color: muted(context))),
+                        ),
+                    ],
+                  )),
+                  panel(Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      sub('Category'),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: cats.keys
+                            .map((c) => ChoiceChip(
+                                  avatar: Container(
+                                    width: 10,
+                                    height: 10,
+                                    decoration: BoxDecoration(color: cats[c], shape: BoxShape.circle),
+                                  ),
+                                  label: Text(c),
+                                  showCheckmark: false,
+                                  selected: cat == c,
+                                  onSelected: (_) => setState(() {
+                                    cat = c;
+                                    if (c == 'Medicine' && repeat == 'none') repeat = 'daily';
+                                  }),
+                                ))
+                            .toList(),
+                      ),
+                    ],
+                  )),
+                  panel(
+                    Column(
+                      children: [
+                        linkRow('Alarm sound', sounds[sound] ?? 'Default', pickSound),
+                        const Divider(height: 1),
+                        linkRow('Early alert', pre == 0 ? 'Off' : '$pre min', pickPre),
+                        const Divider(height: 1),
+                        TextField(
+                          controller: nc,
+                          minLines: 1,
+                          maxLines: 3,
+                          decoration: const InputDecoration(
+                            hintText: 'Add a note (optional)',
+                            border: InputBorder.none,
+                            contentPadding: EdgeInsets.symmetric(vertical: 14),
+                          ),
+                        ),
+                      ],
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: nc,
-              maxLines: 2,
-              decoration: const InputDecoration(
-                labelText: 'Note (optional)',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Row(children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: pickDate,
-                  icon: const Icon(Icons.calendar_today),
-                  label: Text(dateShort(time)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+              child: SizedBox(
+                width: double.infinity,
+                height: 56,
+                child: FilledButton(
+                  onPressed: save,
+                  style: FilledButton.styleFrom(backgroundColor: indigo, foregroundColor: Colors.white),
+                  child: const Text('Save reminder', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
                 ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: pickTime,
-                  icon: const Icon(Icons.access_time),
-                  label: Text(clock(time)),
-                ),
-              ),
-            ]),
-            head('Repeat'),
-            Wrap(
-              spacing: 8,
-              children: repLabel.entries
-                  .map((e) => ChoiceChip(
-                        label: Text(e.value),
-                        selected: repeat == e.key,
-                        onSelected: (_) => setState(() => repeat = e.key),
-                      ))
-                  .toList(),
-            ),
-            if (repeat == 'monthly')
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text('Repeats on day ${time.day} of every month',
-                    style: TextStyle(fontSize: 12, color: muted(context))),
-              ),
-            head('Category'),
-            Wrap(
-              spacing: 8,
-              children: cats.keys
-                  .map((c) => ChoiceChip(
-                        label: Text(c),
-                        selected: cat == c,
-                        onSelected: (_) => setState(() {
-                          cat = c;
-                          if (c == 'Medicine' && repeat == 'none') repeat = 'daily';
-                        }),
-                      ))
-                  .toList(),
-            ),
-            head('Alarm sound'),
-            Wrap(
-              spacing: 8,
-              children: sounds.entries
-                  .map((e) => ChoiceChip(
-                        label: Text(e.value),
-                        selected: sound == e.key,
-                        onSelected: (_) => setState(() => sound = e.key),
-                      ))
-                  .toList(),
-            ),
-            TextButton.icon(
-              onPressed: () => testSound(sound),
-              icon: const Icon(Icons.volume_up),
-              label: const Text('Test this sound'),
-            ),
-            head('Early alert'),
-            Wrap(
-              spacing: 8,
-              children: [0, 5, 10, 30]
-                  .map((m) => ChoiceChip(
-                        label: Text(m == 0 ? 'Off' : '$m min'),
-                        selected: pre == m,
-                        onSelected: (_) => setState(() => pre = m),
-                      ))
-                  .toList(),
-            ),
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(onPressed: save, child: const Text('Save reminder')),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================
+// Full-screen alarm page (swipe up to mark done)
+// ============================================================
+class RingingPage extends StatefulWidget {
+  final Pl p;
+  final bool closeApp;
+  const RingingPage({super.key, required this.p, required this.closeApp});
+  @override
+  State<RingingPage> createState() => _RingingPageState();
+}
+
+class _RingingPageState extends State<RingingPage> {
+  double drag = 0;
+  Reminder? rem;
+
+  @override
+  void initState() {
+    super.initState();
+    Store.load().then((l) {
+      final i = l.indexWhere((e) => e.id == widget.p.id);
+      if (i >= 0 && mounted) setState(() => rem = l[i]);
+    });
+  }
+
+  Future<void> finish(Future<void> Function() action) async {
+    await action();
+    if (!mounted) return;
+    if (widget.closeApp) {
+      SystemNavigator.pop();
+    } else {
+      Navigator.of(context).pop();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.p;
+    final r = rem;
+    const soft = Color(0xFFE0E7FF);
+    return Scaffold(
+      body: Container(
+        width: double.infinity,
+        height: double.infinity,
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF4F46E5), Color(0xFF312E81)],
+          ),
+        ),
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(28, 32, 28, 16),
+            child: Column(
+              children: [
+                SizedBox(
+                  width: 220,
+                  height: 220,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Container(
+                        width: 220,
+                        height: 220,
+                        decoration: BoxDecoration(
+                            shape: BoxShape.circle, border: Border.all(color: Colors.white24, width: 1.5)),
+                      ),
+                      Container(
+                        width: 160,
+                        height: 160,
+                        decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0x14FFFFFF)),
+                      ),
+                      Container(
+                        width: 96,
+                        height: 96,
+                        decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.white),
+                        child: const Icon(Icons.notifications_active, size: 44, color: indigo),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 20),
+                Text(r == null ? 'REMINDER' : 'REMINDER · ${r.cat.toUpperCase()}',
+                    style: const TextStyle(
+                        fontSize: 12, fontWeight: FontWeight.w600, letterSpacing: 1, color: soft)),
+                const SizedBox(height: 8),
+                Text(p.title,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        fontSize: 36, fontWeight: FontWeight.w700, letterSpacing: -0.5, color: Colors.white)),
+                const SizedBox(height: 6),
+                Text(clock(r?.time ?? DateTime.now()),
+                    style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w600, color: soft)),
+                if (r != null && r.note.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(r.note,
+                        textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, color: soft)),
+                  ),
+                const Spacer(),
+                const Text('Snooze for', style: TextStyle(fontSize: 13, color: soft)),
+                const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [5, 10, 30]
+                      .map((m) => Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 5),
+                            child: FilledButton(
+                              onPressed: () => finish(() => snoozeFromDialog(p, mins: m)),
+                              style: FilledButton.styleFrom(
+                                backgroundColor: Colors.white.withOpacity(0.18),
+                                foregroundColor: Colors.white,
+                                minimumSize: const Size(0, 44),
+                              ),
+                              child: Text('$m min'),
+                            ),
+                          ))
+                      .toList(),
+                ),
+                const SizedBox(height: 16),
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragUpdate: (d) =>
+                      setState(() => drag = (drag + d.delta.dy).clamp(-300.0, 0.0).toDouble()),
+                  onVerticalDragEnd: (d) {
+                    if (drag < -110 || (d.primaryVelocity ?? 0) < -700) {
+                      finish(() => markDone(p.id));
+                    } else {
+                      setState(() => drag = 0);
+                    }
+                  },
+                  child: Transform.translate(
+                    offset: Offset(0, drag),
+                    child: Opacity(
+                      opacity: (1 + drag / 300).clamp(0.25, 1.0).toDouble(),
+                      child: const SizedBox(
+                        width: double.infinity,
+                        height: 120,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Icon(Icons.keyboard_arrow_up, size: 30, color: Colors.white38),
+                            Icon(Icons.keyboard_arrow_up, size: 30, color: Colors.white70),
+                            Icon(Icons.keyboard_arrow_up, size: 30, color: Colors.white),
+                            SizedBox(height: 4),
+                            Text('Swipe up to mark done',
+                                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: Colors.white)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
