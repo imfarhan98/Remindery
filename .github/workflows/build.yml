@@ -30,8 +30,10 @@ jobs:
           rm -rf app/lib app/test
           cp -r lib app/lib
 
-      - name: Patch Android project (permissions, sounds, widget)
-        run: python3 patch.py
+        - name: Patch Android project (permissions, sounds, widget, alarm engine)
+        run: |
+          python3 patch.py
+          python3 patch_alarm.py
 
       - name: Use stable signing key
         run: |
