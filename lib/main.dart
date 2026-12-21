@@ -12,6 +12,7 @@ import 'package:home_widget/home_widget.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
+import 'native_alarm.dart';
 import 'package:timezone/data/latest_all.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
 
@@ -57,6 +58,7 @@ const Map<String, String> repLabel = {
   'weekly': 'Weekly',
   'monthly': 'Monthly',
 };
+String soundLabel(String key, String name) => name.isNotEmpty ? name : (sounds[key] ?? 'Default');
 
 Color cardColor(BuildContext c) =>
     Theme.of(c).brightness == Brightness.dark ? const Color(0xFF171C26) : Colors.white;
@@ -75,7 +77,8 @@ class Reminder {
   String repeat; // none, daily, weekly, monthly
   String cat;
   int pre; // minutes before (0 = off)
-  String sound;
+  String sound; // default | beep.. | sys:<uri> | file:<path>
+  String soundName; // display name for custom sounds
   bool done;
   String? lastDone;
   List<String> log;
@@ -89,6 +92,7 @@ class Reminder {
     this.cat = 'Work',
     this.pre = 0,
     this.sound = 'default',
+    this.soundName = '',
     this.done = false,
     this.lastDone,
     List<String>? log,
@@ -103,6 +107,7 @@ class Reminder {
         'cat': cat,
         'pre': pre,
         'sound': sound,
+        'soundName': soundName,
         'done': done,
         'lastDone': lastDone,
         'log': log,
@@ -117,12 +122,12 @@ class Reminder {
         cat: j['cat'] as String? ?? 'Work',
         pre: j['pre'] as int? ?? 0,
         sound: j['sound'] as String? ?? 'default',
+        soundName: j['soundName'] as String? ?? '',
         done: j['done'] as bool? ?? false,
         lastDone: j['lastDone'] as String?,
         log: (j['log'] as List?)?.map((e) => e.toString()).toList() ?? [],
       );
 }
-
 class Store {
   static Future<List<Reminder>> load() async {
     final p = await SharedPreferences.getInstance();
@@ -358,9 +363,13 @@ Future<void> handleAction(NotificationResponse r) async {
 }
 
 Future<void> cancelFor(int id, {bool clearSnooze = true}) async {
-  await notif.cancel(id);
+  await notif.cancel(id); // old notification-style alarms from earlier app versions
   await notif.cancel(id + 500000);
-  if (clearSnooze) await notif.cancel(id + 900000);
+  await Native.cancel(id);
+  if (clearSnooze) {
+    await notif.cancel(id + 900000);
+    await Native.cancel(id + 900000);
+  }
 }
 
 Future<void> schedule(Reminder r, {bool clearSnooze = true}) async {
@@ -375,17 +384,18 @@ Future<void> schedule(Reminder r, {bool clearSnooze = true}) async {
   if (r.repeat == 'monthly') comp = DateTimeComponents.dayOfMonthAndTime;
   if (comp == null && !t.isAfter(now)) return;
 
-  await notif.zonedSchedule(
-    r.id,
-    r.title,
-    r.note.isEmpty ? 'Reminder' : r.note,
-    t,
-    alarmDetails(r.sound),
-    payload: payload,
-    androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-    matchDateTimeComponents: comp,
+  // Main alarm -> native engine (loops sound, full-screen page, survives reboot).
+  await Native.schedule(
+    id: r.id,
+    rid: r.id,
+    time: r.repeat == 'none' ? r.time : nextOcc(r),
+    title: r.title,
+    note: r.note,
+    sound: r.sound,
+    repeat: r.repeat,
   );
 
+  // Early alert stays a normal soft notification.
   if (r.pre > 0) {
     final p = t.subtract(Duration(minutes: r.pre));
     if (comp != null || p.isAfter(now)) {
@@ -403,52 +413,43 @@ Future<void> schedule(Reminder r, {bool clearSnooze = true}) async {
   }
 }
 
-Future<void> snooze(int id, String title, String sound, {int mins = 10}) async {
-  final t = tz.TZDateTime.now(tz.local).add(Duration(minutes: mins));
-  await notif.zonedSchedule(
-    id + 900000,
-    title,
-    'Snoozed reminder',
-    t,
-    alarmDetails(sound),
-    payload: '$id|$sound|$title',
-    androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-  );
-}
-
-// Snooze pressed inside the app dialog: stop the ringing one, keep future repeats.
-Future<void> snoozeFromDialog(Pl p, {int mins = 10}) async {
-  await notif.cancel(p.id);
+// Re-registers every alarm. Runs at app start (also migrates alarms from older versions).
+Future<void> rescheduleAll() async {
   final l = await Store.load();
-  final i = l.indexWhere((e) => e.id == p.id);
-  if (i >= 0 && l[i].repeat != 'none' && !l[i].done) {
-    await schedule(l[i], clearSnooze: false);
+  for (final r in l) {
+    await schedule(r, clearSnooze: false);
   }
-  await snooze(p.id, p.title, p.sound, mins: mins);
 }
 
-Future<void> markDone(int id) async {
+Future<void> snooze(int id, String title, String sound, {int mins = 10}) async {
+  await Native.snooze(id, title, '', sound, mins);
+}
+
+// Snooze pressed on the alarm page: native stops the ringing and sets a one-shot alarm.
+// Future repeats are already scheduled by the native engine.
+Future<void> snoozeFromDialog(Pl p, {int mins = 10}) async {
+  await Native.snooze(p.id, p.title, '', p.sound, mins);
+}
+
+Future<void> markDone(int id, {DateTime? at}) async {
   final l = await Store.load();
   final i = l.indexWhere((e) => e.id == id);
   if (i < 0) return;
   final r = l[i];
-  final nowIso = DateTime.now().toIso8601String();
+  final nowIso = (at ?? DateTime.now()).toIso8601String();
   r.lastDone = nowIso;
   if (r.cat == 'Medicine') r.log.add(nowIso);
   if (r.repeat == 'none') r.done = true;
   await Store.save(l);
   await notif.cancel(id);
   await notif.cancel(id + 900000);
+  await Native.stop(id);
+  await Native.cancel(id + 900000);
   if (r.repeat != 'none') await schedule(r);
   reloadTick.value++;
 }
 
-Future<void> testSound(String s) async {
-  await notif.show(2, 'Sound test', 'This is how your alarm rings', alarmDetails(s),
-      payload: '0|$s|Sound test');
-  await Future.delayed(const Duration(seconds: 4));
-  await notif.cancel(2);
-}
+Future<void> testSound(String s) => Native.preview(s);
 
 Future<void> setSummary(bool on) async {
   if (!on) {
@@ -605,6 +606,11 @@ Parsed parseText(String raw) {
 // ============================================================
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  Native.init();
+  Native.onRing = (payload, bg) {
+    if (bg) alarmLaunch = true;
+    ringing.value = payload;
+  };
   try {
     await initNotifications();
   } catch (e) {
@@ -619,21 +625,21 @@ Future<void> main() async {
     startupError = '${startupError ?? ''}\nSettings load failed: $e';
   }
   try {
-    final d = await notif.getNotificationAppLaunchDetails();
-    if (d?.didNotificationLaunchApp ?? false) {
-      final r = d!.notificationResponse;
-      if (r != null && (r.actionId == null || r.actionId!.isEmpty)) {
-        ringing.value = r.payload;
-        alarmLaunch = true;
-      }
+    // app was started by a ringing alarm
+    final m = await Native.ringingNow();
+    if (m != null) {
+      ringing.value = '${m['rid']}|${m['sound']}|${m['title']}';
+      alarmLaunch = m['bg'] == true;
     }
+  } catch (_) {}
+  try {
+    await rescheduleAll();
   } catch (_) {}
   try {
     await HomeWidget.registerInteractivityCallback(widgetCallback);
   } catch (_) {}
   runApp(const App());
 }
-
 class App extends StatelessWidget {
   const App({super.key});
 
@@ -679,19 +685,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool showDone = false;
   final TextEditingController qc = TextEditingController();
   Timer? ticker;
+  Timer? poller;
+  bool ringingOpen = false;
   StreamSubscription<Uri?>? wsub;
 
-  @override
+   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     reloadTick.addListener(load);
     ringing.addListener(showRinging);
+    Native.onPoll = processNative;
     ticker = Timer.periodic(const Duration(seconds: 30), (_) {
       if (mounted) setState(() {});
     });
+    // checks every 3 s that a ringing alarm always has its full-screen page
+    poller = Timer.periodic(const Duration(seconds: 3), (_) => processNative());
     load();
     askPermissions();
+    processNative();
     try {
       HomeWidget.initiallyLaunchedFromHomeWidget().then(widgetUri);
       wsub = HomeWidget.widgetClicked.listen(widgetUri);
@@ -702,7 +714,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     ticker?.cancel();
+    poller?.cancel();
     wsub?.cancel();
+    Native.onPoll = null;
     WidgetsBinding.instance.removeObserver(this);
     reloadTick.removeListener(load);
     ringing.removeListener(showRinging);
@@ -712,24 +726,45 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) load();
+    if (state == AppLifecycleState.resumed) {
+      load();
+      processNative();
+    }
   }
 
   Future<void> askPermissions() async {
     final a = notif.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
     await a?.requestNotificationsPermission();
     await a?.requestExactAlarmsPermission();
+    // first run: show the alarm permission checklist once
+    final sp = await SharedPreferences.getInstance();
+    if (!(sp.getBool('permShown') ?? false) && mounted) {
+      await sp.setBool('permShown', true);
+      await showAlarmPermissions(context);
+    }
+  }
+// Handles Done pressed on the notification while the app was closed,
+  // and makes sure the alarm page is shown whenever an alarm is ringing.
+  Future<void> processNative() async {
+    try {
+      for (final a in await Native.takeActions()) {
+        final p = a.split(':'); // done:<reminderId>:<millis>
+        if (p.length >= 2 && p[0] == 'done') {
+          final id = int.tryParse(p[1]);
+          final ms = p.length > 2 ? int.tryParse(p[2]) : null;
+          if (id != null) {
+            await markDone(id, at: ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms));
+          }
+        }
+      }
+      final m = await Native.ringingNow();
+      if (m != null && !ringingOpen) {
+        ringing.value = '${m['rid']}|${m['sound']}|${m['title']}';
+      }
+    } catch (_) {}
   }
 
-  Future<void> load() async {
-    final l = await Store.load();
-    l.sort((a, b) {
-      if (a.done != b.done) return a.done ? 1 : -1;
-      return nextOcc(a).compareTo(nextOcc(b));
-    });
-    await pushWidget(l);
-    if (mounted) setState(() => items = l);
-  }
+ 
 
   void snack(String msg, {SnackBarAction? action}) {
     if (!mounted) return;
@@ -745,19 +780,32 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  void showRinging() {
+   void showRinging() {
     final raw = ringing.value;
     if (raw == null || !mounted) return;
     ringing.value = null;
+    if (ringingOpen) return;
     final p = Pl.parse(raw);
     if (p == null || p.id == 0) return;
     final st = WidgetsBinding.instance.lifecycleState;
     final closeApp = alarmLaunch || (st != null && st != AppLifecycleState.resumed);
     alarmLaunch = false;
-    Navigator.of(context).push(MaterialPageRoute<void>(
-      fullscreenDialog: true,
-      builder: (_) => RingingPage(p: p, closeApp: closeApp),
-    ));
+    ringingOpen = true;
+    Navigator.of(context)
+        .push(MaterialPageRoute<void>(
+          fullscreenDialog: true,
+          builder: (_) => RingingPage(p: p, closeApp: closeApp),
+        ))
+        .then((_) => ringingOpen = false);
+  }
+  Future<void> load() async {
+    final l = await Store.load();
+    l.sort((a, b) {
+      if (a.done != b.done) return a.done ? 1 : -1;
+      return nextOcc(a).compareTo(nextOcc(b));
+    });
+    await pushWidget(l);
+    if (mounted) setState(() => items = l);
   }
 
   // ---------- actions ----------
@@ -903,6 +951,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
       if (ok != true) return;
+      for (final old in await Store.load()) {
+        await cancelFor(old.id);
+      }
       await Store.save(list);
       final p = await SharedPreferences.getInstance();
       final mx = list.fold<int>(100, (a, e) => e.id > a ? e.id : a);
@@ -956,6 +1007,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     await p.setBool('summary', v);
                     await setSummary(v);
                     set(() {});
+                  },
+                ),
+                  ListTile(
+                  leading: const Icon(Icons.shield_outlined),
+                  title: const Text('Alarm permissions'),
+                  subtitle: const Text('Overlay, full-screen, battery'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    showAlarmPermissions(context);
                   },
                 ),
                 const Divider(),
@@ -1426,6 +1486,7 @@ class _EditorPageState extends State<EditorPage> {
   String repeat = 'none';
   String cat = 'Work';
   String sound = 'default';
+  String soundName = '';
   int pre = 0;
 
   @override
@@ -1442,6 +1503,7 @@ class _EditorPageState extends State<EditorPage> {
     cat = e?.cat ?? 'Work';
     pre = e?.pre ?? 0;
     sound = e?.sound ?? 'default';
+    soundName = e?.soundName ?? '';
   }
 
   @override
@@ -1473,30 +1535,69 @@ class _EditorPageState extends State<EditorPage> {
     }
   }
 
-  Future<void> pickSound() async {
+   Future<void> pickSound() async {
     final v = await showModalBottomSheet<String>(
       context: context,
+      isScrollControlled: true,
       builder: (c) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: sounds.entries
-              .map((e) => ListTile(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ...sounds.entries.map((e) => ListTile(
                     title: Text(e.value),
-                    leading: Icon(sound == e.key ? Icons.radio_button_checked : Icons.radio_button_off),
+                    leading: Icon(
+                        sound == e.key ? Icons.radio_button_checked : Icons.radio_button_off),
                     trailing: IconButton(
                       icon: const Icon(Icons.volume_up),
                       tooltip: 'Test',
-                      onPressed: () => testSound(e.key),
+                      onPressed: () => Native.preview(e.key),
                     ),
                     onTap: () => Navigator.pop(c, e.key),
-                  ))
-              .toList(),
+                  )),
+              const Divider(),
+              ListTile(
+                leading: const Icon(Icons.library_music_outlined),
+                title: const Text('Phone ringtones & alarms'),
+                subtitle: const Text('Use any sound from your phone library'),
+                onTap: () => Navigator.pop(c, '@ringtone'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.audio_file_outlined),
+                title: const Text('Choose my own audio file'),
+                subtitle: const Text('MP3, WAV, M4A...'),
+                onTap: () => Navigator.pop(c, '@file'),
+              ),
+            ],
+          ),
         ),
       ),
     );
-    if (v != null) setState(() => sound = v);
+    await Native.stopPreview();
+    if (v == null) return;
+    if (v == '@ringtone') {
+      final r = await Native.pickRingtone(sound.startsWith('sys:') ? sound.substring(4) : null);
+      if (r != null) {
+        setState(() {
+          sound = 'sys:${r['uri']}';
+          soundName = r['name']!;
+        });
+      }
+    } else if (v == '@file') {
+      final r = await Native.pickAudioFile();
+      if (r != null) {
+        setState(() {
+          sound = r['key']!;
+          soundName = r['name']!;
+        });
+      }
+    } else {
+      setState(() {
+        sound = v;
+        soundName = '';
+      });
+    }
   }
-
   Future<void> pickPre() async {
     final v = await showModalBottomSheet<int>(
       context: context,
@@ -1536,6 +1637,7 @@ class _EditorPageState extends State<EditorPage> {
     r.cat = cat;
     r.pre = pre;
     r.sound = sound;
+    r.soundName = soundName;
     Navigator.pop(context, r);
   }
 
@@ -1688,8 +1790,7 @@ class _EditorPageState extends State<EditorPage> {
                   panel(
                     Column(
                       children: [
-                        linkRow('Alarm sound', sounds[sound] ?? 'Default', pickSound),
-                        const Divider(height: 1),
+                        linkRow('Alarm sound', soundLabel(sound, soundName), pickSound),
                         linkRow('Early alert', pre == 0 ? 'Off' : '$pre min', pickPre),
                         const Divider(height: 1),
                         TextField(
@@ -1743,6 +1844,10 @@ class _RingingPageState extends State<RingingPage> {
   double drag = 0;
   Reminder? rem;
 
+   Timer? watch;
+  bool busy = false;
+  bool closing = false;
+
   @override
   void initState() {
     super.initState();
@@ -1750,11 +1855,23 @@ class _RingingPageState extends State<RingingPage> {
       final i = l.indexWhere((e) => e.id == widget.p.id);
       if (i >= 0 && mounted) setState(() => rem = l[i]);
     });
+    // Close this page by itself if the alarm was stopped from the notification (Done / Snooze).
+    watch = Timer.periodic(const Duration(seconds: 1), (_) async {
+      if (busy || closing) return;
+      final m = await Native.ringingNow();
+      if (m == null) leave();
+    });
   }
 
-  Future<void> finish(Future<void> Function() action) async {
-    await action();
-    if (!mounted) return;
+  @override
+  void dispose() {
+    watch?.cancel();
+    super.dispose();
+  }
+
+  void leave() {
+    if (closing || !mounted) return;
+    closing = true;
     if (widget.closeApp) {
       SystemNavigator.pop();
     } else {
@@ -1762,6 +1879,12 @@ class _RingingPageState extends State<RingingPage> {
     }
   }
 
+  Future<void> finish(Future<void> Function() action) async {
+    if (closing || busy) return;
+    busy = true;
+    await action();
+    leave();
+  }
   @override
   Widget build(BuildContext context) {
     final p = widget.p;
