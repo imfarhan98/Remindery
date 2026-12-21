@@ -22,7 +22,6 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-
       - name: Create Android project and copy our code
         run: |
           flutter create --org com.reminder --project-name reminder_app --platforms android app
