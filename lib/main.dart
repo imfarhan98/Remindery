@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -12,9 +11,11 @@ import 'package:home_widget/home_widget.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
-import 'native_alarm.dart';
 import 'package:timezone/data/latest_all.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
+
+import 'native_alarm.dart';
+import 'profile_notes.dart';
 
 // ============================================================
 // Globals
@@ -58,6 +59,8 @@ const Map<String, String> repLabel = {
   'weekly': 'Weekly',
   'monthly': 'Monthly',
 };
+
+// Name shown for a sound: custom name (ringtone / file) or the built-in label.
 String soundLabel(String key, String name) => name.isNotEmpty ? name : (sounds[key] ?? 'Default');
 
 Color cardColor(BuildContext c) =>
@@ -128,6 +131,7 @@ class Reminder {
         log: (j['log'] as List?)?.map((e) => e.toString()).toList() ?? [],
       );
 }
+
 class Store {
   static Future<List<Reminder>> load() async {
     final p = await SharedPreferences.getInstance();
@@ -254,34 +258,8 @@ Future<void> widgetCallback(Uri? uri) async {
 
 // ============================================================
 // Notifications / alarms
+// (the main alarm is handled by the native engine, see native_alarm.dart)
 // ============================================================
-NotificationDetails alarmDetails(String sound) {
-  final custom = sound != 'default' && sounds.containsKey(sound);
-  return NotificationDetails(
-    android: AndroidNotificationDetails(
-      'alarm_${custom ? sound : 'default'}_v2',
-      'Alarm · ${sounds[sound] ?? 'Default'}',
-      channelDescription: 'Rings at reminder time',
-      importance: Importance.max,
-      priority: Priority.max,
-      category: AndroidNotificationCategory.alarm,
-      fullScreenIntent: true,
-      audioAttributesUsage: AudioAttributesUsage.alarm,
-      sound: custom ? RawResourceAndroidNotificationSound('tone_$sound') : null,
-      playSound: true,
-      enableVibration: true,
-      visibility: NotificationVisibility.public,
-      additionalFlags: Int32List.fromList(<int>[4]), // repeat sound until dismissed
-      ongoing: true,
-      autoCancel: false,
-      actions: const <AndroidNotificationAction>[
-        AndroidNotificationAction('snooze', 'Snooze 10 min', cancelNotification: true),
-        AndroidNotificationAction('done', 'Done', cancelNotification: true),
-      ],
-    ),
-  );
-}
-
 NotificationDetails softDetails() => const NotificationDetails(
       android: AndroidNotificationDetails(
         'soft_channel_v1',
@@ -332,7 +310,8 @@ Future<void> initTimezone() async {
 Future<void> initNotifications() async {
   await initTimezone();
   await notif.initialize(
-    const InitializationSettings(android: AndroidInitializationSettings('@mipmap/ic_launcher')),
+    const InitializationSettings(
+        android: AndroidInitializationSettings('@drawable/ic_stat_bell')),
     onDidReceiveNotificationResponse: onResponse,
     onDidReceiveBackgroundNotificationResponse: notifBg,
   );
@@ -640,6 +619,7 @@ Future<void> main() async {
   } catch (_) {}
   runApp(const App());
 }
+
 class App extends StatelessWidget {
   const App({super.key});
 
@@ -650,7 +630,7 @@ class App extends StatelessWidget {
       builder: (_, dark, __) => ValueListenableBuilder<bool>(
         valueListenable: bigFont,
         builder: (_, big, __) => MaterialApp(
-          title: 'Reminder',
+          title: 'NudgeNote',
           debugShowCheckedModeBanner: false,
           themeMode: dark ? ThemeMode.dark : ThemeMode.light,
           theme: ThemeData(
@@ -689,7 +669,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool ringingOpen = false;
   StreamSubscription<Uri?>? wsub;
 
-   @override
+  @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
@@ -702,7 +682,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     // checks every 3 s that a ringing alarm always has its full-screen page
     poller = Timer.periodic(const Duration(seconds: 3), (_) => processNative());
     load();
-    askPermissions();
+    startup();
     processNative();
     try {
       HomeWidget.initiallyLaunchedFromHomeWidget().then(widgetUri);
@@ -732,6 +712,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  // first launch: create the offline account, then ask for permissions
+  Future<void> startup() async {
+    await ProfileStore.load();
+    NoteStore.load().then(pushNoteWidget);
+    if (profile.value == null && mounted) {
+      await Navigator.of(context).push<bool>(MaterialPageRoute<bool>(
+        fullscreenDialog: true,
+        builder: (_) => const ProfilePage(first: true),
+      ));
+    }
+    if (mounted) setState(() {});
+    await askPermissions();
+  }
+
+  Future<void> openNotes({int? openId, bool createNew = false}) async {
+    final r = await Navigator.of(context).push<String>(MaterialPageRoute<String>(
+      builder: (_) => NotesPage(openId: openId, createNew: createNew),
+    ));
+    // "Set reminder" was pressed on a note
+    if (r != null && r.isNotEmpty) openEditor(title: r);
+  }
+
   Future<void> askPermissions() async {
     final a = notif.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
     await a?.requestNotificationsPermission();
@@ -743,7 +745,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await showAlarmPermissions(context);
     }
   }
-// Handles Done pressed on the notification while the app was closed,
+
+  // Handles Done pressed on the notification while the app was closed,
   // and makes sure the alarm page is shown whenever an alarm is ringing.
   Future<void> processNative() async {
     try {
@@ -764,7 +767,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
- 
+  Future<void> load() async {
+    final l = await Store.load();
+    l.sort((a, b) {
+      if (a.done != b.done) return a.done ? 1 : -1;
+      return nextOcc(a).compareTo(nextOcc(b));
+    });
+    await pushWidget(l);
+    if (mounted) setState(() => items = l);
+  }
 
   void snack(String msg, {SnackBarAction? action}) {
     if (!mounted) return;
@@ -777,10 +788,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (u == null || !mounted) return;
     if (u.host == 'add') {
       WidgetsBinding.instance.addPostFrameCallback((_) => openEditor());
+    } else if (u.host == 'note' || u.host == 'newnote') {
+      final id = int.tryParse(u.queryParameters['id'] ?? '');
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => openNotes(openId: id, createNew: u.host == 'newnote'));
     }
   }
 
-   void showRinging() {
+  void showRinging() {
     final raw = ringing.value;
     if (raw == null || !mounted) return;
     ringing.value = null;
@@ -797,15 +812,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           builder: (_) => RingingPage(p: p, closeApp: closeApp),
         ))
         .then((_) => ringingOpen = false);
-  }
-  Future<void> load() async {
-    final l = await Store.load();
-    l.sort((a, b) {
-      if (a.done != b.done) return a.done ? 1 : -1;
-      return nextOcc(a).compareTo(nextOcc(b));
-    });
-    await pushWidget(l);
-    if (mounted) setState(() => items = l);
   }
 
   // ---------- actions ----------
@@ -891,22 +897,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     snack('Deleted', action: SnackBarAction(label: 'Undo', onPressed: () => restore(snap)));
   }
 
-  String backupJson(List<Reminder> l) =>
-      jsonEncode({'app': 'remindery', 'v': 1, 'reminders': l.map((e) => e.toJson()).toList()});
+  Future<String> backupJson(List<Reminder> l) async => jsonEncode({
+        'app': 'nudgenote',
+        'v': 2,
+        'reminders': l.map((e) => e.toJson()).toList(),
+        'notes': (await NoteStore.load()).map((e) => e.toJson()).toList(),
+        'profile': profile.value?.toJson(),
+      });
 
   Future<void> backup() async {
     final l = await Store.load();
-    await Clipboard.setData(ClipboardData(text: backupJson(l)));
+    await Clipboard.setData(ClipboardData(text: await backupJson(l)));
     snack('Backup copied (${l.length} reminders).');
   }
 
   Future<void> exportFile() async {
     try {
       final l = await Store.load();
-      final f = File('${Directory.systemTemp.path}/remindery-backup.json');
-      await f.writeAsString(backupJson(l));
+      final f = File('${Directory.systemTemp.path}/nudgenote-backup.json');
+      await f.writeAsString(await backupJson(l));
       await Share.shareXFiles([XFile(f.path, mimeType: 'application/json')],
-          subject: 'Remindery backup');
+          subject: 'NudgeNote backup');
     } catch (e) {
       snack('Could not export: $e');
     }
@@ -951,10 +962,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
       if (ok != true) return;
+      // remove the alarms of the reminders that are being replaced
       for (final old in await Store.load()) {
         await cancelFor(old.id);
       }
       await Store.save(list);
+      if (m['notes'] is List) {
+        await NoteStore.save((m['notes'] as List)
+            .map((e) => Note.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList());
+      }
+      if (m['profile'] is Map) {
+        await ProfileStore.save(Profile.fromJson(Map<String, dynamic>.from(m['profile'] as Map)));
+      }
       final p = await SharedPreferences.getInstance();
       final mx = list.fold<int>(100, (a, e) => e.id > a ? e.id : a);
       if ((p.getInt('nextId') ?? 100) < mx) await p.setInt('nextId', mx);
@@ -982,6 +1002,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: indigo,
+                    foregroundColor: Colors.white,
+                    child: Text(profile.value?.initial ?? '?'),
+                  ),
+                  title: Text(profile.value?.name ?? 'Create account'),
+                  subtitle: Text(profile.value?.summary ?? ''),
+                  trailing: const Icon(Icons.edit_outlined),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    await Navigator.of(context).push<bool>(
+                        MaterialPageRoute<bool>(builder: (_) => const ProfilePage()));
+                    if (mounted) setState(() {});
+                  },
+                ),
+                const Divider(),
                 SwitchListTile(
                   title: const Text('Dark mode'),
                   value: darkMode.value,
@@ -1009,7 +1046,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     set(() {});
                   },
                 ),
-                  ListTile(
+                ListTile(
                   leading: const Icon(Icons.shield_outlined),
                   title: const Text('Alarm permissions'),
                   subtitle: const Text('Overlay, full-screen, battery'),
@@ -1055,7 +1092,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 const Padding(
                   padding: EdgeInsets.all(16),
                   child: Text(
-                    'Tip: for reliable alarms set Battery to "Unrestricted" for this app and allow "Alarms & reminders" in phone settings. To add the home screen widget: long-press the home screen, Widgets, Reminder.',
+                    'Tip: for reliable alarms set Battery to "Unrestricted" for this app and allow "Alarms & reminders" in phone settings. To add the home screen widget: long-press the home screen, Widgets, NudgeNote.',
                     style: TextStyle(fontSize: 12),
                   ),
                 ),
@@ -1240,9 +1277,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   String greeting() {
     final h = DateTime.now().hour;
-    if (h < 12) return 'Good morning';
-    if (h < 17) return 'Good afternoon';
-    return 'Good evening';
+    final g = h < 12 ? 'Good morning' : (h < 17 ? 'Good afternoon' : 'Good evening');
+    final n = profile.value?.firstName ?? '';
+    return n.isEmpty ? g : '$g, $n';
   }
 
   @override
@@ -1274,15 +1311,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 fontSize: 32, fontWeight: FontWeight.w700, letterSpacing: -0.5)),
                       ],
                     ),
-                    IconButton.filled(
-                      onPressed: openSettings,
-                      tooltip: 'Settings',
-                      style: IconButton.styleFrom(
-                        backgroundColor: cardColor(context),
-                        foregroundColor: Theme.of(context).colorScheme.onSurface,
+                    Row(mainAxisSize: MainAxisSize.min, children: [
+                      IconButton.filled(
+                        onPressed: () => openNotes(),
+                        tooltip: 'Notes',
+                        style: IconButton.styleFrom(
+                          backgroundColor: cardColor(context),
+                          foregroundColor: Theme.of(context).colorScheme.onSurface,
+                        ),
+                        icon: const Icon(Icons.sticky_note_2_outlined),
                       ),
-                      icon: const Icon(Icons.menu),
-                    ),
+                      const SizedBox(width: 8),
+                      IconButton.filled(
+                        onPressed: openSettings,
+                        tooltip: 'Settings',
+                        style: IconButton.styleFrom(
+                          backgroundColor: cardColor(context),
+                          foregroundColor: Theme.of(context).colorScheme.onSurface,
+                        ),
+                        icon: const Icon(Icons.menu),
+                      ),
+                    ]),
                   ],
                 ),
                 if (startupError != null)
@@ -1535,7 +1584,7 @@ class _EditorPageState extends State<EditorPage> {
     }
   }
 
-   Future<void> pickSound() async {
+  Future<void> pickSound() async {
     final v = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
@@ -1598,6 +1647,7 @@ class _EditorPageState extends State<EditorPage> {
       });
     }
   }
+
   Future<void> pickPre() async {
     final v = await showModalBottomSheet<int>(
       context: context,
@@ -1662,7 +1712,12 @@ class _EditorPageState extends State<EditorPage> {
           child: Row(children: [
             Text(label, style: const TextStyle(fontSize: 15)),
             const Spacer(),
-            Text('$value ›', style: TextStyle(fontSize: 15, color: muted(context))),
+            Flexible(
+              child: Text('$value ›',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 15, color: muted(context))),
+            ),
           ]),
         ),
       );
@@ -1791,6 +1846,7 @@ class _EditorPageState extends State<EditorPage> {
                     Column(
                       children: [
                         linkRow('Alarm sound', soundLabel(sound, soundName), pickSound),
+                        const Divider(height: 1),
                         linkRow('Early alert', pre == 0 ? 'Off' : '$pre min', pickPre),
                         const Divider(height: 1),
                         TextField(
@@ -1843,8 +1899,7 @@ class RingingPage extends StatefulWidget {
 class _RingingPageState extends State<RingingPage> {
   double drag = 0;
   Reminder? rem;
-
-   Timer? watch;
+  Timer? watch;
   bool busy = false;
   bool closing = false;
 
@@ -1885,6 +1940,7 @@ class _RingingPageState extends State<RingingPage> {
     await action();
     leave();
   }
+
   @override
   Widget build(BuildContext context) {
     final p = widget.p;
