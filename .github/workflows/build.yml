@@ -22,16 +22,24 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+
       - name: Create Android project and copy our code
         run: |
           flutter create --org com.reminder --project-name reminder_app --platforms android app
           cp pubspec.yaml app/pubspec.yaml
           rm -rf app/lib app/test
           cp -r lib app/lib
-      - name: Patch Android project (permissions, sounds, widget, alarm engine)
+
+      - name: Patch Android project (permissions, sounds, widgets, alarm engine)
         run: |
           python3 patch.py
           python3 patch_alarm.py
+          python3 patch_notes.py
+
+      - name: Make app icons and app name
+        run: |
+          python3 -m pip install pillow || python3 -m pip install --break-system-packages pillow
+          python3 make_icon.py
 
       - name: Use stable signing key
         run: |
@@ -80,9 +88,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
-          name: Reminder App v${{ github.run_number }}
+          name: NudgeNote v${{ github.run_number }}
           files: |
             app/build/app/outputs/flutter-apk/app-release.apk
+            playstore_icon_512.png
             logcat.txt
             screenshot.png
             alive.txt
